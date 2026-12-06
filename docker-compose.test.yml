@@ -1,0 +1,30 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: items_test
+      POSTGRES_USER: items
+      POSTGRES_PASSWORD: items_test_password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U items -d items_test"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  tests:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+      target: builder
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    environment:
+      DATABASE_URL: postgresql+psycopg://items:items_test_password@db:5432/items_test
+    depends_on:
+      db:
+        condition: service_healthy
+    command: >-
+      sh -c "pip install --no-cache-dir -r app/requirements-dev.txt
+      && pytest tests/unit tests/integration --cov=app --cov-report=xml:coverage.xml"
