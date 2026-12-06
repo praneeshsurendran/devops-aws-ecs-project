@@ -1,0 +1,97 @@
+name: CD - Verify Staging & Deploy Production
+
+on:
+  workflow_run:
+    workflows: ["CI - Build, Test, Scan & Deploy Staging"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Git SHA / Image tag to deploy'
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-2
+  ECR_REPOSITORY: python-ecs-app
+
+jobs:
+  staging-verification:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Acceptance Tests (Live Staging)
+        env:
+          BASE_URL: ${{ secrets.STAGING_URL }}
+        run: |
+          pip install pytest httpx
+          pytest tests/acceptance/
+
+      - name: Dynamic Security Scan (OWASP ZAP Baseline)
+        uses: zaproxy/action-baseline@v0.12.0
+        with:
+          target: ${{ secrets.STAGING_URL }}
+          fail_action: true
+
+      - name: Load & Stress Testing (k6)
+        uses: grafana/k6-action@v0.3.1
+        with:
+          filename: tests/load/stress-test.js
+        env:
+          TARGET_URL: ${{ secrets.STAGING_URL }}
+
+  deploy-production:
+    needs: staging-verification
+    runs-on: ubuntu-latest
+    environment:
+      name: production # Configure Required Reviewers in GitHub Settings
+      url: ${{ secrets.PROD_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine Image Tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "sha=${{ github.event.inputs.image_tag }}" >> $GITHUB_OUTPUT
+          else
+            echo "sha=${{ github.event.workflow_run.head_sha }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Render Production Task Definition
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ecs/task-def-prod.json
+          container-name: python-app
+          image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.sha }}
+
+      - name: Deploy to ECS Production
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: python-app-prod-service
+          cluster: python-app-prod-cluster
+          wait-for-service-stability: true

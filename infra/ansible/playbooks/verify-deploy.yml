@@ -1,0 +1,19 @@
+- name: Verify ECS Deployment Health
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Check /health endpoint returns HTTP 200
+      ansible.builtin.uri:
+        url: "{{ target_url }}/health"
+        method: GET
+        status_code: 200
+        return_content: true
+      register: health_check
+      retries: 5
+      delay: 10
+      until: health_check.status == 200
+
+    - name: Print Health Response
+      ansible.builtin.debug:
+        msg: "Service is healthy: {{ health_check.json }}"
